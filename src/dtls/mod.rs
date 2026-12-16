@@ -671,8 +671,13 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
                         FragmentOutcome::Dropped => ackable = false,
                     }
                 }
-                // A new flight of ours acknowledges this record implicitly.
-                if ackable && generation == self.flight_generation {
+                // During the handshake, a new flight of ours acknowledges this record
+                // implicitly. Post-handshake messages are always acknowledged explicitly
+                // (RFC 9147, Section 8), even when we answer a KeyUpdate with our own.
+                let implicit = generation != self.flight_generation
+                    && self.phase != Phase::Connected
+                    && number.epoch < 3;
+                if ackable && !implicit {
                     let _ = self.to_ack.push(number);
                 }
             }
@@ -1183,7 +1188,13 @@ where
     /// Send what processing a datagram calls for.
     async fn react(&mut self, out: &Outcome) -> Result<(), TlsError> {
         if out.new_flight {
-            return self.start_flight().await;
+            self.start_flight().await?;
+            // Records of a post-handshake message still need their own ACK; during the
+            // handshake the new flight acknowledged them and nothing is left to send.
+            if out.send_ack {
+                self.send_ack().await?;
+            }
+            return Ok(());
         }
         if out.peer_retransmitted {
             // The peer did not get our last flight, or our ACK.
