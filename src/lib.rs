@@ -69,6 +69,9 @@ mod change_cipher_spec;
 mod cipher_suites;
 mod common;
 mod config;
+#[cfg(feature = "dtls")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dtls")))]
+pub mod dtls;
 mod connection;
 mod content_types;
 pub mod crypto;
@@ -137,6 +140,8 @@ pub enum TlsError {
     EncodeError,
     DecodeError,
     Io(embedded_io::ErrorKind),
+    /// A DTLS flight was retransmitted the configured number of times without an answer.
+    Timeout,
 }
 
 impl embedded_io::Error for TlsError {

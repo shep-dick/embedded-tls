@@ -74,6 +74,11 @@ where
         })
     }
 
+    /// The `random` field of this hello.
+    pub(crate) fn random(&self) -> &[u8; 32] {
+        &self.random
+    }
+
     pub(crate) fn encode(&self, buf: &mut CryptoBuffer<'_>) -> Result<(), TlsError> {
         buf.push_u16(LEGACY_VERSION)
             .map_err(|_| TlsError::EncodeError)?;
@@ -168,7 +173,7 @@ where
         Ok(())
     }
 
-    fn encode_key_share(&self, buf: &mut CryptoBuffer<'_>) -> Result<(), TlsError> {
+    pub(crate) fn encode_key_share(&self, buf: &mut CryptoBuffer<'_>) -> Result<(), TlsError> {
         #[cfg(not(feature = "x25519"))]
         let public_key = self
             .secret
@@ -271,7 +276,7 @@ where
 /// Whether `name` is an IP address, which RFC 6066 section 3 keeps out of SNI. A DNS name has
 /// no `:`, and its last label is never all digits (RFC 3696, section 2), so this does not link
 /// an address parser. The verifier parses the name in full.
-fn is_ip_address(name: &str) -> bool {
+pub(crate) fn is_ip_address(name: &str) -> bool {
     name.contains(':') || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 

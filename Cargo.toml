@@ -12,7 +12,7 @@ keywords = ["embedded", "async", "tls", "no_std", "network"]
 exclude = [".github", ".cargo"]
 
 [package.metadata.docs.rs]
-features = ["webpki", "rustpki", "rsa", "ed25519", "p256", "p384", "x25519", "mlkem", "exporter"]
+features = ["webpki", "rustpki", "rsa", "ed25519", "p256", "p384", "x25519", "mlkem", "exporter", "dtls"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
@@ -26,6 +26,10 @@ embedded-io-adapters = { version = "0.7", optional = true }
 webpki = { package = "rustls-webpki", version = "0.103.16", default-features = false, optional = true }
 pki-types = { package = "rustls-pki-types", version = "1.14", default-features = false, optional = true }
 der = { version = "0.8", features = ["derive", "oid", "heapless"] }
+
+# DTLS 1.3
+embedded-hal-async = { version = "1.0", optional = true }
+embassy-futures = { version = "0.1", optional = true }
 
 # Logging alternatives
 log = { version = "0.4", optional = true }
@@ -61,3 +65,5 @@ x25519 = []
 mlkem = []
 key-share-p384 = []
 exporter = []
+# DTLS 1.3 client over datagram sockets (RFC 9147).
+dtls = ["dep:embedded-hal-async", "dep:embassy-futures"]
