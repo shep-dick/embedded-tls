@@ -39,6 +39,7 @@ const EXTENSION_SIGNATURE_ALGORITHMS: u16 = 13;
 const COOKIE_FLAG_GROUP: u8 = 1;
 
 /// What a DTLS server needs to accept a connection.
+#[derive(Clone, Copy)]
 pub struct DtlsServerContext<'a> {
     certificates: &'a [Certificate<&'a [u8]>],
     private_key: &'a PrivateKey,
@@ -322,10 +323,9 @@ impl<CipherSuite: DtlsCipherSuite> HandshakeRole<CipherSuite> for ServerHandshak
     }
 }
 
-impl<Socket, Delay, CipherSuite> DtlsConnection<'_, Socket, Delay, CipherSuite>
+impl<Socket, CipherSuite> DtlsConnection<'_, Socket, CipherSuite>
 where
     Socket: DatagramSocket,
-    Delay: DelayNs,
     CipherSuite: DtlsCipherSuite,
 {
     /// Run the handshake as the server. Returns once the client's `Finished` has been
@@ -333,8 +333,9 @@ where
     ///
     /// `socket` must deliver this client's datagrams only: route datagrams by the sender's
     /// address before this connection sees them, and pass that address in `context`.
-    /// Datagrams that are not an acceptable `ClientHello` are ignored until one arrives, so wrap
-    /// the call in a timeout to bound the wait.
+    /// Datagrams that are not an acceptable `ClientHello` are ignored until one arrives. If the
+    /// socket times out before then, `accept` returns [`TlsError::Io`] with
+    /// [`embedded_io::ErrorKind::TimedOut`] and can be called again.
     pub async fn accept(&mut self, context: DtlsServerContext<'_>) -> Result<(), TlsError> {
         if self.engine.phase != Phase::Idle {
             return Err(TlsError::InternalError);
@@ -345,6 +346,13 @@ where
         self.engine.role = Role::Server;
         self.engine.phase = Phase::WaitClientHello;
         let result = self.accept_inner(&context).await;
+        if matches!(result, Err(TlsError::Io(ErrorKind::TimedOut)))
+            && self.engine.phase == Phase::WaitClientHello
+        {
+            // No client yet; the cookie keeps nothing, so starting over loses nothing.
+            self.engine.phase = Phase::Idle;
+            return result;
+        }
         if let Err(e) = result {
             if let TlsError::AbortHandshake(level, description) = e {
                 let _ = self.send_alert(level, description).await;

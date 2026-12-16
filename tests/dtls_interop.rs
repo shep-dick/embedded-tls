@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use embedded_hal_async::delay::DelayNs;
 use embedded_tls::dtls::{DatagramSocket, DtlsConfig, DtlsConnection, DtlsServerContext};
 use embedded_tls::{
     Aes128GcmSha256, Certificate, InsecureNoVerify, PrivateKey, TlsConfig, TlsContext, TlsError,
@@ -39,6 +38,7 @@ fn wolfssl_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// A connected UDP socket with a one-second receive timeout, as RFC 9147 recommends.
 struct Udp(UdpSocket);
 
 impl DatagramSocket for Udp {
@@ -49,16 +49,22 @@ impl DatagramSocket for Udp {
     }
 
     async fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.0.recv(buf).await
+        tokio::time::timeout(Duration::from_secs(1), self.0.recv(buf))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
     }
 }
 
-struct Delay;
-
-impl DelayNs for Delay {
-    async fn delay_ns(&mut self, ns: u32) {
-        tokio::time::sleep(Duration::from_nanos(u64::from(ns))).await;
-    }
+/// Call again after a socket timeout, as an application does.
+macro_rules! retrying {
+    ($call:expr) => {
+        loop {
+            match $call {
+                Err(TlsError::Io(embedded_io::ErrorKind::TimedOut)) => continue,
+                result => break result,
+            }
+        }
+    };
 }
 
 /// Kills the wolfSSL process if a test fails before it exits.
@@ -122,15 +128,17 @@ async fn client_against_wolfssl(extra: &[&str]) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket.connect(("127.0.0.1", port)).await.unwrap();
     let (mut rx, mut tx, mut hs) = (vec![0; 4096], vec![0; 4096], vec![0; 4096]);
-    let mut dtls: DtlsConnection<'_, _, _, Aes128GcmSha256> =
-        DtlsConnection::new(Udp(socket), Delay, DtlsConfig::new(), &mut rx, &mut tx, &mut hs);
+    let mut dtls: DtlsConnection<'_, _, Aes128GcmSha256> =
+        DtlsConnection::new(Udp(socket), DtlsConfig::new(), &mut rx, &mut tx, &mut hs);
     let config = TlsConfig::new().with_server_name("www.wolfssl.com");
     within(dtls.open(TlsContext::new(&config, InsecureNoVerify)))
         .await
         .expect("handshake with wolfSSL server");
     dtls.send(b"hello wolfssl").await.unwrap();
     let mut buf = [0; 512];
-    let len = within(dtls.recv(&mut buf)).await.expect("reply");
+    let len = within(async { retrying!(dtls.recv(&mut buf).await) })
+        .await
+        .expect("reply");
     let reply = String::from_utf8_lossy(&buf[..len]).into_owned();
     let _ = within(dtls.close()).await;
 
@@ -198,9 +206,8 @@ fn server_against_wolfssl(extra: &[&str], require_cookie: bool) {
         socket.connect(peer).await.unwrap();
         let peer_bytes = peer.to_string();
         let (mut rx, mut tx, mut hs) = (vec![0; 4096], vec![0; 4096], vec![0; 4096]);
-        let mut dtls: DtlsConnection<'_, _, _, Aes128GcmSha256> = DtlsConnection::new(
+        let mut dtls: DtlsConnection<'_, _, Aes128GcmSha256> = DtlsConnection::new(
             Udp(socket),
-            Delay,
             DtlsConfig::new(),
             &mut rx,
             &mut tx,
@@ -211,13 +218,13 @@ fn server_against_wolfssl(extra: &[&str], require_cookie: bool) {
         if !require_cookie {
             context = context.without_cookie();
         }
-        dtls.accept(context).await.expect("handshake with wolfSSL client");
+        retrying!(dtls.accept(context).await).expect("handshake with wolfSSL client");
         let mut buf = [0; 512];
-        let len = dtls.recv(&mut buf).await.expect("message from wolfSSL client");
+        let len = retrying!(dtls.recv(&mut buf).await).expect("message from wolfSSL client");
         let received = buf[..len].to_vec();
         dtls.send(b"I hear you, wolfSSL").await.unwrap();
         // wolfSSL's client closes after the reply; wait for its close_notify.
-        match dtls.recv(&mut buf).await {
+        match retrying!(dtls.recv(&mut buf).await) {
             Ok(_) | Err(TlsError::ConnectionClosed) => {}
             Err(e) => panic!("after the reply: {e:?}"),
         }

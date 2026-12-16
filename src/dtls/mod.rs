@@ -14,22 +14,33 @@
 //! - `NewSessionTicket` and `KeyUpdate` after the handshake (Section 8).
 //!
 //! Like the rest of the crate, it is `no_std`, does not allocate and works with Embassy: the
-//! socket is any [`DatagramSocket`], and the retransmission timer is any
-//! [`embedded_hal_async::delay::DelayNs`], such as `embassy_time::Delay`.
+//! socket is any [`DatagramSocket`].
+//!
+//! # Timeouts
+//!
+//! Like the rest of the crate, DTLS has no timer of its own. A lost flight is resent when the
+//! socket's `recv` returns an error of kind [`embedded_io::ErrorKind::TimedOut`], so **give the
+//! socket a receive timeout**: RFC 9147 recommends one second. Each timeout counts as one tick.
+//! The first resend comes after one tick, and the wait doubles after each resend, up to
+//! [`DtlsConfig::with_max_backoff`] ticks. Without a timeout on the socket, a lost datagram
+//! stalls the handshake.
+//!
+//! With Embassy, wrap the socket's receive in `embassy_time::with_timeout` and turn its
+//! `TimeoutError` into an error of kind `TimedOut`; with Tokio, use `tokio::time::timeout`.
 //!
 //! # Example
 //!
 //! ```no_run
-//! # async fn example(socket: impl embedded_tls::dtls::DatagramSocket, delay: impl embedded_hal_async::delay::DelayNs) {
+//! # async fn example(socket: impl embedded_tls::dtls::DatagramSocket) {
 //! use embedded_tls::dtls::{DtlsConfig, DtlsConnection};
 //! use embedded_tls::{Aes128GcmSha256, InsecureNoVerify, TlsConfig, TlsContext};
 //!
 //! let mut rx = [0; 2048];
 //! let mut tx = [0; 2048];
 //! let mut handshake = [0; 4096];
-//! let mut dtls: DtlsConnection<_, _, Aes128GcmSha256> = DtlsConnection::new(
+//! // `socket` returns a `TimedOut` error after a second without a datagram.
+//! let mut dtls: DtlsConnection<_, Aes128GcmSha256> = DtlsConnection::new(
 //!     socket,
-//!     delay,
 //!     DtlsConfig::new(),
 //!     &mut rx,
 //!     &mut tx,
@@ -79,9 +90,7 @@ pub use server::DtlsServerContext;
 
 pub use record::SnCipher;
 
-use embassy_futures::select::{Either, select};
-use embedded_hal_async::delay::DelayNs;
-use embedded_io::Error as _;
+use embedded_io::{Error as _, ErrorKind};
 use heapless::Vec;
 
 use crate::alert::{AlertDescription, AlertLevel};
@@ -126,9 +135,10 @@ impl DtlsCipherSuite for Aes256GcmSha384 {
 
 /// A connected datagram socket, such as a UDP socket with a fixed peer.
 ///
-/// Each `send` is one datagram, and each `recv` returns one whole datagram. `recv` must be
-/// cancel-safe: the connection drops its future when the retransmission timer fires first.
-/// `embassy-net`'s `UdpSocket` and Tokio's `UdpSocket` both qualify.
+/// Each `send` is one datagram, and each `recv` returns one whole datagram. `recv` should
+/// return an error of kind [`embedded_io::ErrorKind::TimedOut`] when no datagram arrives within
+/// the socket's receive timeout: that is what drives retransmission (see the module
+/// documentation). A timeout must lose nothing: the next `recv` returns the next datagram.
 #[allow(async_fn_in_trait)]
 pub trait DatagramSocket {
     /// The socket's error.
@@ -159,8 +169,7 @@ impl<T: DatagramSocket> DatagramSocket for &mut T {
 #[must_use = "DtlsConfig does nothing unless consumed"]
 pub struct DtlsConfig {
     mtu: usize,
-    initial_timeout_ms: u32,
-    max_timeout_ms: u32,
+    max_backoff: u8,
     max_retransmissions: u8,
 }
 
@@ -171,13 +180,12 @@ impl Default for DtlsConfig {
 }
 
 impl DtlsConfig {
-    /// The defaults: datagrams of at most 1200 bytes, a first retransmission after one second,
-    /// doubling up to 60 seconds, and at most 6 retransmissions of a flight.
+    /// The defaults: datagrams of at most 1200 bytes, a wait between resends that doubles up to
+    /// 60 socket timeouts, and at most 6 retransmissions of a flight.
     pub const fn new() -> Self {
         Self {
             mtu: 1200,
-            initial_timeout_ms: 1000,
-            max_timeout_ms: 60_000,
+            max_backoff: 60,
             max_retransmissions: 6,
         }
     }
@@ -189,17 +197,11 @@ impl DtlsConfig {
         self
     }
 
-    /// The first retransmission timeout, in milliseconds. RFC 9147 recommends one second; a
-    /// network with a known shorter round trip can use less.
-    pub const fn with_initial_timeout_ms(mut self, ms: u32) -> Self {
-        self.initial_timeout_ms = if ms == 0 { 1 } else { ms };
-        self
-    }
-
-    /// The longest retransmission timeout, in milliseconds. The timeout doubles at each
-    /// retransmission up to this value.
-    pub const fn with_max_timeout_ms(mut self, ms: u32) -> Self {
-        self.max_timeout_ms = ms;
+    /// The longest wait between resends of a flight, counted in socket receive timeouts. The
+    /// first resend comes after one timeout, and the wait doubles at each resend up to this
+    /// many. With a one-second socket timeout, the default of 60 matches RFC 9147. At least 1.
+    pub const fn with_max_backoff(mut self, timeouts: u8) -> Self {
+        self.max_backoff = if timeouts == 0 { 1 } else { timeouts };
         self
     }
 
@@ -467,7 +469,10 @@ struct Engine<CipherSuite: DtlsCipherSuite> {
     to_ack: Vec<RecordNumber, 32>,
     rx_len: usize,
     rx_pos: usize,
-    timeout_ms: u32,
+    /// Socket timeouts to wait before resending the current flight.
+    backoff: u8,
+    /// Socket timeouts since the flight was last sent.
+    waited: u8,
     retransmissions: u8,
 }
 
@@ -498,7 +503,8 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
             to_ack: Vec::new(),
             rx_len: 0,
             rx_pos: 0,
-            timeout_ms: 0,
+            backoff: 1,
+            waited: 0,
             retransmissions: 0,
         }
     }
@@ -1146,12 +1152,11 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
 ///   certificate when one is used, plus one MTU.
 /// - `handshake_buf` reassembles one handshake message from the server at a time. It must hold
 ///   the largest one, usually the server's `Certificate`: 4 kB suits most certificate chains.
-pub struct DtlsConnection<'a, Socket, Delay, CipherSuite>
+pub struct DtlsConnection<'a, Socket, CipherSuite>
 where
     CipherSuite: DtlsCipherSuite,
 {
     socket: Socket,
-    delay: Delay,
     config: DtlsConfig,
     rx: &'a mut [u8],
     tx: &'a mut [u8],
@@ -1159,16 +1164,15 @@ where
     engine: Engine<CipherSuite>,
 }
 
-impl<'a, Socket, Delay, CipherSuite> DtlsConnection<'a, Socket, Delay, CipherSuite>
+impl<'a, Socket, CipherSuite> DtlsConnection<'a, Socket, CipherSuite>
 where
     Socket: DatagramSocket,
-    Delay: DelayNs,
     CipherSuite: DtlsCipherSuite,
 {
-    /// Create a connection over `socket`, with `delay` as the retransmission timer.
+    /// Create a connection over `socket`. Give the socket a receive timeout: see the module
+    /// documentation.
     pub fn new(
         socket: Socket,
-        delay: Delay,
         config: DtlsConfig,
         rx_buf: &'a mut [u8],
         tx_buf: &'a mut [u8],
@@ -1176,7 +1180,6 @@ where
     ) -> Self {
         Self {
             socket,
-            delay,
             config,
             rx: rx_buf,
             tx: tx_buf,
@@ -1252,9 +1255,8 @@ where
         self.start_flight().await?;
         let mut junk = 0u8;
         while self.engine.phase != Phase::Connected {
-            let timeout = self.engine.timeout_ms;
-            match select(self.socket.recv(self.rx), self.delay.delay_ms(timeout)).await {
-                Either::First(Ok(len)) => {
+            match self.socket.recv(self.rx).await {
+                Ok(len) => {
                     self.engine.rx_len = len;
                     self.engine.rx_pos = 0;
                     let mut out = Outcome::default();
@@ -1278,8 +1280,8 @@ where
                         self.on_timeout().await?;
                     }
                 }
-                Either::First(Err(e)) => return Err(TlsError::Io(e.kind())),
-                Either::Second(()) => self.on_timeout().await?,
+                Err(e) if e.kind() == ErrorKind::TimedOut => self.on_tick().await?,
+                Err(e) => return Err(TlsError::Io(e.kind())),
             }
         }
         Ok(())
@@ -1314,8 +1316,19 @@ where
         Ok(())
     }
 
-    /// The retransmission timer fired.
+    /// The socket's receive timed out.
+    async fn on_tick(&mut self) -> Result<(), TlsError> {
+        self.engine.waited = self.engine.waited.saturating_add(1);
+        if self.engine.waited >= self.engine.backoff {
+            self.on_timeout().await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Nothing came back in time: resend the flight, and wait longer next time.
     async fn on_timeout(&mut self) -> Result<(), TlsError> {
+        self.engine.waited = 0;
         if self.engine.retransmissions >= self.config.max_retransmissions {
             warn!(
                 "DTLS: giving up after {} retransmissions",
@@ -1324,11 +1337,11 @@ where
             return Err(TlsError::Timeout);
         }
         self.engine.retransmissions += 1;
-        self.engine.timeout_ms = self.engine.timeout_ms.saturating_mul(2).min(
-            self.config
-                .max_timeout_ms
-                .max(self.config.initial_timeout_ms),
-        );
+        self.engine.backoff = self
+            .engine
+            .backoff
+            .saturating_mul(2)
+            .min(self.config.max_backoff);
         if self.engine.phase == Phase::WaitServerFlight && !self.engine.to_ack.is_empty() {
             // Part of the server's flight arrived: tell it which part (RFC 9147, Section 7.1).
             self.send_ack().await
@@ -1337,9 +1350,10 @@ where
         }
     }
 
-    /// Send a new flight for the first time, resetting the retransmission timer.
+    /// Send a new flight for the first time, resetting the wait before a resend.
     async fn start_flight(&mut self) -> Result<(), TlsError> {
-        self.engine.timeout_ms = self.config.initial_timeout_ms;
+        self.engine.backoff = 1;
+        self.engine.waited = 0;
         self.engine.retransmissions = 0;
         self.send_flight().await
     }
@@ -1538,20 +1552,16 @@ where
                 continue;
             }
 
-            let len = if self.engine.flight.active {
-                let timeout = self.engine.timeout_ms;
-                match select(self.socket.recv(self.rx), self.delay.delay_ms(timeout)).await {
-                    Either::First(result) => result.map_err(|e| TlsError::Io(e.kind()))?,
-                    Either::Second(()) => {
-                        self.on_timeout().await?;
-                        continue;
-                    }
+            let len = match self.socket.recv(self.rx).await {
+                Ok(len) => len,
+                // A flight of ours is still unacknowledged: resend it when it is time.
+                Err(e) if e.kind() == ErrorKind::TimedOut && self.engine.flight.active => {
+                    self.on_tick().await?;
+                    continue;
                 }
-            } else {
-                self.socket
-                    .recv(self.rx)
-                    .await
-                    .map_err(|e| TlsError::Io(e.kind()))?
+                // Otherwise the timeout is the caller's, as for TLS: calling `recv` again is
+                // safe.
+                Err(e) => return Err(TlsError::Io(e.kind())),
             };
             self.engine.rx_len = len;
             self.engine.rx_pos = 0;
@@ -1575,9 +1585,9 @@ where
         self.engine.phase == Phase::Connected
     }
 
-    /// Give back the socket and the timer.
-    pub fn free(self) -> (Socket, Delay) {
-        (self.socket, self.delay)
+    /// Give back the socket.
+    pub fn free(self) -> Socket {
+        self.socket
     }
 }
 

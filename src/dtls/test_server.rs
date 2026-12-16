@@ -75,9 +75,17 @@ pub(super) struct End {
     state: Arc<Mutex<LinkState>>,
     tx: UnboundedSender<StdVec<u8>>,
     rx: UnboundedReceiver<StdVec<u8>>,
+    /// The receive timeout, as a socket's: `recv` fails with `TimedOut` after it.
+    timeout: Option<Duration>,
 }
 
 impl End {
+    /// Give this end a receive timeout.
+    pub(super) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     fn deliver(&self, datagram: &[u8]) {
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
@@ -115,10 +123,13 @@ impl DatagramSocket for End {
     }
 
     async fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        let datagram = self
-            .rx
-            .recv()
-            .await
+        let received = match self.timeout {
+            Some(timeout) => tokio::time::timeout(timeout, self.rx.recv())
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?,
+            None => self.rx.recv().await,
+        };
+        let datagram = received
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::ConnectionReset))?;
         let len = datagram.len().min(buf.len());
         buf[..len].copy_from_slice(&datagram[..len]);
@@ -141,12 +152,14 @@ pub(super) fn link(
         state: state.clone(),
         tx: to_server_tx,
         rx: to_client_rx,
+        timeout: None,
     };
     let server = End {
         direction: Direction::ToClient,
         state: state.clone(),
         tx: to_client_tx,
         rx: to_server_rx,
+        timeout: None,
     };
     (client, server, state)
 }
@@ -154,15 +167,6 @@ pub(super) fn link(
 /// A link that passes everything.
 pub(super) fn clean_link() -> (End, End, Arc<Mutex<LinkState>>) {
     link(|_, _, _| Action::Pass)
-}
-
-/// The retransmission timer, on Tokio.
-pub(super) struct TokioDelay;
-
-impl DelayNs for TokioDelay {
-    async fn delay_ns(&mut self, ns: u32) {
-        tokio::time::sleep(Duration::from_nanos(u64::from(ns))).await;
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -896,18 +900,28 @@ impl Buffers {
     }
 }
 
+/// The receive timeout of our client and server in these tests: one tick of the resend wait.
+const TICK: Duration = Duration::from_millis(30);
+
+/// Resend after 30 ms, waiting at most 16 ticks (480 ms) between resends.
 pub(super) fn fast() -> DtlsConfig {
-    DtlsConfig::new()
-        .with_initial_timeout_ms(30)
-        .with_max_timeout_ms(500)
+    DtlsConfig::new().with_max_backoff(16)
 }
 
-type Client<'a> = DtlsConnection<'a, End, TokioDelay, Aes128GcmSha256>;
+type Client<'a> = DtlsConnection<'a, End, Aes128GcmSha256>;
 
 fn client<'a>(end: End, config: DtlsConfig, b: &'a mut Buffers) -> Client<'a> {
+    client_with_tick(end, config, b, TICK)
+}
+
+fn client_with_tick<'a>(
+    end: End,
+    config: DtlsConfig,
+    b: &'a mut Buffers,
+    tick: Duration,
+) -> Client<'a> {
     DtlsConnection::new(
-        end,
-        TokioDelay,
+        end.with_timeout(tick),
         config,
         &mut b.rx,
         &mut b.tx,
@@ -926,8 +940,21 @@ async fn open(client: &mut Client<'_>) {
 async fn echo(client: &mut Client<'_>, message: &[u8]) {
     client.send(message).await.expect("send");
     let mut buf = [0u8; 256];
-    let len = client.recv(&mut buf).await.expect("recv");
+    let len = recv_retrying(client, &mut buf).await.expect("recv");
     assert_eq!(&buf[..len], message);
+}
+
+/// Receive, calling again after a socket timeout, as an application does.
+async fn recv_retrying(
+    connection: &mut DtlsConnection<'_, End, Aes128GcmSha256>,
+    buf: &mut [u8],
+) -> Result<usize, TlsError> {
+    loop {
+        match connection.recv(buf).await {
+            Err(TlsError::Io(embedded_io::ErrorKind::TimedOut)) => continue,
+            result => return result,
+        }
+    }
 }
 
 /// Each test gets a deadline, so that a hang fails instead of stalling the suite.
@@ -1177,13 +1204,13 @@ async fn an_unanswered_client_hello_times_out() {
     within(async {
         let (client_end, _server_end, link) = link(|_, _, _| Action::Drop);
         let mut b = Buffers::new();
-        let mut client = client(
+        let mut client = client_with_tick(
             client_end,
             DtlsConfig::new()
-                .with_initial_timeout_ms(5)
-                .with_max_timeout_ms(20)
+                .with_max_backoff(4)
                 .with_max_retransmissions(3),
             &mut b,
+            Duration::from_millis(5),
         );
         let config = TlsConfig::new().with_server_name("factbird.com");
         let result = client
@@ -1215,9 +1242,8 @@ async fn run_our_server(
     let key = PrivateKey::from_sec1_der(&key_der).unwrap();
     let certificates = [Certificate::X509(&cert[..])];
     let mut b = Buffers::new();
-    let mut server: DtlsConnection<'_, _, _, Aes128GcmSha256> = DtlsConnection::new(
-        end,
-        TokioDelay,
+    let mut server: DtlsConnection<'_, _, Aes128GcmSha256> = DtlsConnection::new(
+        end.with_timeout(TICK),
         config,
         &mut b.rx,
         &mut b.tx,
@@ -1227,11 +1253,17 @@ async fn run_our_server(
     if without_cookie {
         context = context.without_cookie();
     }
-    server.accept(context).await?;
+    // No ClientHello before the socket's timeout: wait again, as a real server would.
+    loop {
+        match server.accept(context.clone()).await {
+            Err(TlsError::Io(embedded_io::ErrorKind::TimedOut)) => continue,
+            result => break result?,
+        }
+    }
     let mut echoed = 0;
     let mut buf = [0u8; 512];
     loop {
-        match server.recv(&mut buf).await {
+        match recv_retrying(&mut server, &mut buf).await {
             Ok(len) => {
                 server.send(&buf[..len]).await?;
                 echoed += 1;
