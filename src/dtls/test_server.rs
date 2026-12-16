@@ -129,8 +129,8 @@ impl DatagramSocket for End {
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?,
             None => self.rx.recv().await,
         };
-        let datagram = received
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::ConnectionReset))?;
+        let datagram =
+            received.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::ConnectionReset))?;
         let len = datagram.len().min(buf.len());
         buf[..len].copy_from_slice(&datagram[..len]);
         Ok(len)

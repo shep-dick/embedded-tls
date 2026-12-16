@@ -178,10 +178,7 @@ fn server_against_wolfssl(extra: &[&str], require_cookie: bool) {
         .unwrap();
     let socket = runtime.block_on(UdpSocket::bind("127.0.0.1:0")).unwrap();
     let port = socket.local_addr().unwrap().port();
-    let ca = format!(
-        "{}/tests/data/ca-cert.pem",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let ca = format!("{}/tests/data/ca-cert.pem", env!("CARGO_MANIFEST_DIR"));
     let client = Process(
         Command::new(dir.join("examples/client/client"))
             .current_dir(&dir)
@@ -206,13 +203,8 @@ fn server_against_wolfssl(extra: &[&str], require_cookie: bool) {
         socket.connect(peer).await.unwrap();
         let peer_bytes = peer.to_string();
         let (mut rx, mut tx, mut hs) = (vec![0; 4096], vec![0; 4096], vec![0; 4096]);
-        let mut dtls: DtlsConnection<'_, _, Aes128GcmSha256> = DtlsConnection::new(
-            Udp(socket),
-            DtlsConfig::new(),
-            &mut rx,
-            &mut tx,
-            &mut hs,
-        );
+        let mut dtls: DtlsConnection<'_, _, Aes128GcmSha256> =
+            DtlsConnection::new(Udp(socket), DtlsConfig::new(), &mut rx, &mut tx, &mut hs);
         let mut context =
             DtlsServerContext::new(&certificates, &key, &COOKIE_SECRET, peer_bytes.as_bytes());
         if !require_cookie {
@@ -238,7 +230,10 @@ fn server_against_wolfssl(extra: &[&str], require_cookie: bool) {
         "wolfSSL client failed:\n{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(stdout.contains("I hear you, wolfSSL"), "client output:\n{stdout}");
+    assert!(
+        stdout.contains("I hear you, wolfSSL"),
+        "client output:\n{stdout}"
+    );
     assert!(!received.is_empty());
 }
 
