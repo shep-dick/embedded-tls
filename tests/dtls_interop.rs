@@ -107,6 +107,11 @@ async fn within<T>(f: impl Future<Output = T>) -> T {
 
 /// Our client against wolfSSL's example server. `extra` adds server options.
 async fn client_against_wolfssl(extra: &[&str]) {
+    client_against_wolfssl_with(extra, false).await;
+}
+
+/// With `client_cert`, the server asks for our certificate and checks it against our test CA.
+async fn client_against_wolfssl_with(extra: &[&str], client_cert: bool) {
     let Some(dir) = wolfssl_dir() else { return };
     let port = free_port();
     let server = Process(
@@ -114,8 +119,16 @@ async fn client_against_wolfssl(extra: &[&str]) {
             .current_dir(&dir)
             .args(["-u", "-v", "4", "-p", &port.to_string()])
             .args(["-c", "certs/server-ecc.pem", "-k", "certs/ecc-key.pem"])
-            // Don't ask for a client certificate.
-            .args(["-d", "-l", "TLS13-AES128-GCM-SHA256"])
+            .args(["-l", "TLS13-AES128-GCM-SHA256"])
+            // Ask for our certificate, or don't.
+            .args(if client_cert {
+                vec![
+                    "-A".to_string(),
+                    format!("{}/tests/data/ca-cert.pem", env!("CARGO_MANIFEST_DIR")),
+                ]
+            } else {
+                vec!["-d".to_string()]
+            })
             .args(extra)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -131,7 +144,14 @@ async fn client_against_wolfssl(extra: &[&str]) {
     let mut dtls: DtlsConnection<'_, _, Aes128GcmSha256> =
         DtlsConnection::new(Udp(socket), DtlsConfig::new(), &mut rx, &mut tx, &mut hs);
     let config = TlsConfig::new().with_server_name("www.wolfssl.com");
-    within(dtls.open(TlsContext::new(&config, InsecureNoVerify)))
+    let cert = pem_parser::pem_to_der(include_str!("data/client-cert.pem"));
+    let key_der = pem_parser::pem_to_der(include_str!("data/client-key.pem"));
+    let key = PrivateKey::from_sec1_der(&key_der).unwrap();
+    let mut context = TlsContext::new(&config, InsecureNoVerify);
+    if client_cert {
+        context = context.with_client_cert(Certificate::X509(&cert[..]), &key);
+    }
+    within(dtls.open(context))
         .await
         .expect("handshake with wolfSSL server");
     dtls.send(b"hello wolfssl").await.unwrap();
@@ -167,6 +187,12 @@ async fn our_client_and_wolfssl_server_with_a_cookie() {
 #[tokio::test]
 async fn our_client_and_wolfssl_server_key_update() {
     client_against_wolfssl(&["-U"]).await;
+}
+
+/// wolfSSL's server asks for a client certificate and verifies ours.
+#[tokio::test]
+async fn our_client_certificate_and_wolfssl_server() {
+    client_against_wolfssl_with(&[], true).await;
 }
 
 /// Our server against wolfSSL's example client. `extra` adds client options.
