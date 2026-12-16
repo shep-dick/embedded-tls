@@ -51,6 +51,13 @@
 //! and `close` work as on the client. One connection serves one client: route datagrams by
 //! the sender's address to the connection for that peer.
 //!
+//! # Interoperability
+//!
+//! `tests/dtls_interop.rs` runs the client and the server against wolfSSL 5.8.2's example
+//! server and client: with and without cookies, with a `KeyUpdate` from the server, and with
+//! a client that sends no key share. Set `WOLFSSL_DIR` to a wolfSSL tree built with
+//! `--enable-dtls --enable-dtls13` to run them.
+//!
 //! # Limits
 //!
 //! - The server does not ask for client certificates, and its key exchange group is the one
