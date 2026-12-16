@@ -1,4 +1,4 @@
-//! A DTLS 1.3 client (RFC 9147) over datagram transports.
+//! A DTLS 1.3 client and server (RFC 9147) over datagram transports.
 //!
 //! DTLS 1.3 is TLS 1.3 adapted to transports that lose, reorder and duplicate datagrams, such
 //! as UDP. This module reuses the TLS 1.3 handshake messages, certificate verification and
@@ -43,20 +43,32 @@
 //! # }
 //! ```
 //!
+//! # Server
+//!
+//! [`DtlsConnection::accept`] runs the same connection as a server. It authenticates with a
+//! certificate chain and private key, and by default answers each client's first `ClientHello`
+//! with a stateless cookie (see [`DtlsServerContext`]). After `accept` returns, `send`, `recv`
+//! and `close` work as on the client. One connection serves one client: route datagrams by
+//! the sender's address to the connection for that peer.
+//!
 //! # Limits
 //!
-//! - Client only, like the rest of the crate.
+//! - The server does not ask for client certificates, and its key exchange group is the one
+//!   chosen at build time (`x25519`, `key-share-p384` or P-256 otherwise).
 //! - No pre-shared keys, session resumption or early data. A `NewSessionTicket` is acknowledged
-//!   and otherwise ignored.
+//!   and otherwise ignored, and the server sends none.
 //! - No connection IDs (RFC 9146).
-//! - A `HelloRetryRequest` that asks for another key share is refused; one that carries only a
-//!   cookie is answered.
+//! - On the client, a `HelloRetryRequest` that asks for another key share is refused; one that
+//!   carries only a cookie is answered.
 //! - Application data records are not fragmented: each [`DtlsConnection::send`] is one record in
 //!   one datagram, and must fit the configured MTU.
 
 mod handshake;
 mod key_schedule;
 mod record;
+mod server;
+
+pub use server::DtlsServerContext;
 
 pub use record::SnCipher;
 
@@ -68,8 +80,8 @@ use heapless::Vec;
 use crate::alert::{AlertDescription, AlertLevel};
 use crate::buffer::CryptoBuffer;
 use crate::config::{
-    Aes128GcmSha256, Aes256GcmSha384, Certificate, InsecureNoVerify, PrivateKey, TlsCipherSuite,
-    TlsContext, TlsVerifier,
+    Aes128GcmSha256, Aes256GcmSha384, Certificate, PrivateKey, TlsCipherSuite, TlsContext,
+    TlsVerifier,
 };
 use crate::crypto::{TlsHash, certificate_verify_message};
 use crate::handshake::certificate::CertificateRef;
@@ -87,8 +99,7 @@ use handshake::{
 };
 use key_schedule::KeySchedule;
 use record::{
-    CIPHERTEXT_HEADER_LEN, CIPHERTEXT_OVERHEAD, ContentType, Epoch, PLAINTEXT_HEADER_LEN,
-    RawRecord,
+    CIPHERTEXT_HEADER_LEN, CIPHERTEXT_OVERHEAD, ContentType, Epoch, PLAINTEXT_HEADER_LEN, RawRecord,
 };
 
 /// A TLS 1.3 cipher suite that DTLS 1.3 can use: it also names the cipher that protects record
@@ -200,6 +211,10 @@ enum Phase {
     WaitServerHello,
     WaitServerFlight,
     WaitAck,
+    /// Server: waiting for a `ClientHello`, keeping no state until it carries our cookie.
+    WaitClientHello,
+    /// Server: our flight is out, waiting for the client's `Finished`.
+    WaitClientFlight,
     Connected,
     Closed,
 }
@@ -237,12 +252,17 @@ struct FlightMessage {
     start: usize,
     len: usize,
     seq: u16,
+    /// The epoch the message goes in: a server's flight starts in the clear and goes on in
+    /// epoch 2.
+    protection: Protection,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct SentRecord {
     number: RecordNumber,
     round: u8,
+    /// Which message of the flight the record carries a fragment of.
+    message: u8,
     acked: bool,
 }
 
@@ -250,7 +270,7 @@ struct SentRecord {
 struct Flight {
     /// The messages occupy the transmit buffer up to here; datagrams are built after it.
     end: usize,
-    messages: Vec<FlightMessage, 4>,
+    messages: Vec<FlightMessage, 6>,
     protection: Protection,
     records: Vec<SentRecord, 32>,
     round: u8,
@@ -269,8 +289,8 @@ impl Flight {
         }
     }
 
-    /// Note a record sent in the current round.
-    fn log(&mut self, number: RecordNumber) {
+    /// Note a record sent in the current round, carrying a fragment of message `message`.
+    fn log(&mut self, number: RecordNumber, message: u8) {
         if self.records.is_full() {
             let round = self.round;
             self.records.retain(|r| r.round == round);
@@ -280,8 +300,23 @@ impl Flight {
         let _ = self.records.push(SentRecord {
             number,
             round: self.round,
+            message,
             acked: false,
         });
+    }
+
+    /// Whether the peer acknowledged every fragment of message `message` in some round: it
+    /// then has the message, and a retransmission can leave it out (RFC 9147, Section 7.1).
+    fn message_acked(&self, message: u8) -> bool {
+        self.records.iter().any(|r| {
+            r.message == message
+                && r.acked
+                && self
+                    .records
+                    .iter()
+                    .filter(|o| o.round == r.round && o.message == message)
+                    .all(|o| o.acked)
+        })
     }
 
     /// Mark `number` as acknowledged, and return whether every record of one transmission of
@@ -340,8 +375,75 @@ struct HandshakeContext<'c, CipherSuite: DtlsCipherSuite, Verifier> {
     cookie: Vec<u8, MAX_COOKIE_LEN>,
 }
 
+/// The handshake messages one side reads while its handshake runs: the client reads the
+/// server's, the server reads the client's.
+trait HandshakeRole<CipherSuite: DtlsCipherSuite> {
+    fn on_message(
+        &mut self,
+        engine: &mut Engine<CipherSuite>,
+        message: &[u8],
+        epoch: u64,
+        tx: &mut [u8],
+        out: &mut Outcome,
+    ) -> Result<(), TlsError>;
+}
+
+impl<CipherSuite: DtlsCipherSuite, Verifier: TlsVerifier<CipherSuite>> HandshakeRole<CipherSuite>
+    for HandshakeContext<'_, CipherSuite, Verifier>
+{
+    fn on_message(
+        &mut self,
+        engine: &mut Engine<CipherSuite>,
+        message: &[u8],
+        epoch: u64,
+        tx: &mut [u8],
+        out: &mut Outcome,
+    ) -> Result<(), TlsError> {
+        match engine.phase {
+            Phase::WaitServerHello => {
+                if message[0] != HANDSHAKE_SERVER_HELLO || epoch != 0 {
+                    return Err(unexpected_message());
+                }
+                engine.handle_server_hello(message, tx, self, out)
+            }
+            Phase::WaitServerFlight => {
+                if epoch != 2 {
+                    return Err(unexpected_message());
+                }
+                engine.handle_server_flight(message, tx, self, out)
+            }
+            _ => Err(unexpected_message()),
+        }
+    }
+}
+
+/// Used once the handshake is over: any handshake message other than the post-handshake ones
+/// is unexpected.
+struct NoHandshake;
+
+impl<CipherSuite: DtlsCipherSuite> HandshakeRole<CipherSuite> for NoHandshake {
+    fn on_message(
+        &mut self,
+        _engine: &mut Engine<CipherSuite>,
+        _message: &[u8],
+        _epoch: u64,
+        _tx: &mut [u8],
+        _out: &mut Outcome,
+    ) -> Result<(), TlsError> {
+        Err(unexpected_message())
+    }
+}
+
+/// Which end of the connection we are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Client,
+    Server,
+}
+
 /// The protocol state of a connection, apart from its buffers and I/O.
 struct Engine<CipherSuite: DtlsCipherSuite> {
+    role: Role,
     phase: Phase,
     plaintext_seq: u64,
     read_handshake: Option<Epoch<CipherSuite>>,
@@ -373,6 +475,7 @@ fn decode_error() -> TlsError {
 impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
     fn new() -> Self {
         Self {
+            role: Role::Client,
             phase: Phase::Idle,
             plaintext_seq: 0,
             read_handshake: None,
@@ -429,6 +532,7 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
                 start,
                 len,
                 seq: self.next_send_seq,
+                protection: self.flight.protection,
             })
             .map_err(|_| TlsError::InternalError)?;
         self.next_send_seq = self.next_send_seq.wrapping_add(1);
@@ -489,7 +593,10 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
     /// The protection for records that are not part of a flight, such as ACKs and alerts.
     fn current_protection(&self) -> Protection {
         if self.write_application.is_some()
-            && matches!(self.phase, Phase::WaitAck | Phase::Connected | Phase::Closed)
+            && matches!(
+                self.phase,
+                Phase::WaitAck | Phase::Connected | Phase::Closed
+            )
         {
             Protection::Application
         } else if self.write_handshake.is_some() {
@@ -501,8 +608,7 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
 
     fn read_epoch(&mut self, bits: u8) -> Option<&mut Epoch<CipherSuite>> {
         let matches = |e: &Option<Epoch<CipherSuite>>| {
-            e.as_ref()
-                .is_some_and(|e| (e.epoch & 0b11) as u8 == bits)
+            e.as_ref().is_some_and(|e| (e.epoch & 0b11) as u8 == bits)
         };
         if matches(&self.read_application) {
             self.read_application.as_mut()
@@ -517,12 +623,12 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
 
     /// Process the records left in the receive buffer. When `deliver` is set, stop at the first
     /// application data record and report it; otherwise application data is dropped.
-    fn process<Verifier: TlsVerifier<CipherSuite>>(
+    fn process<H: HandshakeRole<CipherSuite>>(
         &mut self,
         rx: &mut [u8],
         handshake_buf: &mut [u8],
         tx: &mut [u8],
-        mut hs: Option<&mut HandshakeContext<'_, CipherSuite, Verifier>>,
+        mut hs: Option<&mut H>,
         deliver: bool,
         out: &mut Outcome,
     ) -> Result<(), TlsError> {
@@ -615,14 +721,14 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_content<Verifier: TlsVerifier<CipherSuite>>(
+    fn handle_content<H: HandshakeRole<CipherSuite>>(
         &mut self,
         content_type: ContentType,
         number: RecordNumber,
         content: &[u8],
         handshake_buf: &mut [u8],
         tx: &mut [u8],
-        mut hs: Option<&mut HandshakeContext<'_, CipherSuite, Verifier>>,
+        mut hs: Option<&mut H>,
         out: &mut Outcome,
     ) -> Result<(), TlsError> {
         match content_type {
@@ -677,7 +783,9 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
                 let implicit = generation != self.flight_generation
                     && self.phase != Phase::Connected
                     && number.epoch < 3;
-                if ackable && !implicit {
+                // A ClientHello retransmitted after the handshake is not acknowledged.
+                let stale_hello = number.epoch == 0 && self.phase == Phase::Connected;
+                if ackable && !implicit && !stale_hello {
                     let _ = self.to_ack.push(number);
                 }
             }
@@ -690,8 +798,7 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
                     return Err(decode_error());
                 }
                 let level = AlertLevel::of(content[0]).ok_or(TlsError::DecodeError)?;
-                let description =
-                    AlertDescription::of(content[1]).ok_or(TlsError::DecodeError)?;
+                let description = AlertDescription::of(content[1]).ok_or(TlsError::DecodeError)?;
                 if let AlertDescription::CloseNotify = description {
                     self.phase = Phase::Closed;
                     return Err(TlsError::ConnectionClosed);
@@ -751,37 +858,27 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
         Ok(())
     }
 
-    fn handle_message<Verifier: TlsVerifier<CipherSuite>>(
+    fn handle_message<H: HandshakeRole<CipherSuite>>(
         &mut self,
         message: &[u8],
         epoch: u64,
         tx: &mut [u8],
-        hs: Option<&mut HandshakeContext<'_, CipherSuite, Verifier>>,
+        hs: Option<&mut H>,
         out: &mut Outcome,
     ) -> Result<(), TlsError> {
         let msg_type = message[0];
         trace!("DTLS: handshake message {} in epoch {}", msg_type, epoch);
         match self.phase {
-            Phase::WaitServerHello => {
+            Phase::WaitServerHello | Phase::WaitServerFlight | Phase::WaitClientFlight => {
                 let hs = hs.ok_or(TlsError::InternalError)?;
-                if msg_type != HANDSHAKE_SERVER_HELLO || epoch != 0 {
-                    return Err(unexpected_message());
-                }
-                self.handle_server_hello(message, tx, hs, out)
-            }
-            Phase::WaitServerFlight => {
-                let hs = hs.ok_or(TlsError::InternalError)?;
-                if epoch != 2 {
-                    return Err(unexpected_message());
-                }
-                self.handle_server_flight(message, tx, hs, out)
+                hs.on_message(self, message, epoch, tx, out)
             }
             Phase::WaitAck | Phase::Connected => {
                 if epoch < 3 {
                     return Err(unexpected_message());
                 }
                 match msg_type {
-                    HANDSHAKE_NEW_SESSION_TICKET => {
+                    HANDSHAKE_NEW_SESSION_TICKET if self.role == Role::Client => {
                         // We do not resume sessions. A ticket needs the client's Finished, so it
                         // also confirms the server has our flight.
                         out.send_ack = true;
@@ -796,7 +893,7 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
                     _ => Err(unexpected_message()),
                 }
             }
-            Phase::Idle | Phase::Closed => Err(unexpected_message()),
+            Phase::Idle | Phase::WaitClientHello | Phase::Closed => Err(unexpected_message()),
         }
     }
 
@@ -937,11 +1034,9 @@ impl<CipherSuite: DtlsCipherSuite> Engine<CipherSuite> {
                     ));
                 }
                 hs.key_schedule.application(&hs.transcript)?;
-                self.read_application =
-                    Some(Epoch::new(3, &hs.key_schedule.server_application)?);
+                self.read_application = Some(Epoch::new(3, &hs.key_schedule.server_application)?);
                 self.write_client_flight(tx, hs)?;
-                self.write_application =
-                    Some(Epoch::new(3, &hs.key_schedule.client_application)?);
+                self.write_application = Some(Epoch::new(3, &hs.key_schedule.client_application)?);
                 self.phase = Phase::WaitAck;
                 out.new_flight = true;
             }
@@ -1087,7 +1182,10 @@ where
     ///
     /// The `TlsConfig` of the context supplies the server name, ALPN protocols, signature schemes
     /// and key share groups; the verifier checks the server's certificate, as for TLS.
-    pub async fn open<Verifier>(&mut self, context: TlsContext<'_, Verifier>) -> Result<(), TlsError>
+    pub async fn open<Verifier>(
+        &mut self,
+        context: TlsContext<'_, Verifier>,
+    ) -> Result<(), TlsError>
     where
         Verifier: TlsVerifier<CipherSuite>,
     {
@@ -1140,20 +1238,15 @@ where
         result
     }
 
-    async fn handshake<Verifier: TlsVerifier<CipherSuite>>(
+    async fn handshake<H: HandshakeRole<CipherSuite>>(
         &mut self,
-        hs: &mut HandshakeContext<'_, CipherSuite, Verifier>,
+        hs: &mut H,
     ) -> Result<(), TlsError> {
         self.start_flight().await?;
         let mut junk = 0u8;
         while self.engine.phase != Phase::Connected {
             let timeout = self.engine.timeout_ms;
-            match select(
-                self.socket.recv(self.rx),
-                self.delay.delay_ms(timeout),
-            )
-            .await
-            {
+            match select(self.socket.recv(self.rx), self.delay.delay_ms(timeout)).await {
                 Either::First(Ok(len)) => {
                     self.engine.rx_len = len;
                     self.engine.rx_pos = 0;
@@ -1204,7 +1297,7 @@ where
                         self.send_ack().await?;
                     }
                 }
-                Phase::WaitAck => self.send_flight().await?,
+                Phase::WaitAck | Phase::WaitClientFlight => self.send_flight().await?,
                 _ => {}
             }
         }
@@ -1217,15 +1310,18 @@ where
     /// The retransmission timer fired.
     async fn on_timeout(&mut self) -> Result<(), TlsError> {
         if self.engine.retransmissions >= self.config.max_retransmissions {
-            warn!("DTLS: giving up after {} retransmissions", self.engine.retransmissions);
+            warn!(
+                "DTLS: giving up after {} retransmissions",
+                self.engine.retransmissions
+            );
             return Err(TlsError::Timeout);
         }
         self.engine.retransmissions += 1;
-        self.engine.timeout_ms = self
-            .engine
-            .timeout_ms
-            .saturating_mul(2)
-            .min(self.config.max_timeout_ms.max(self.config.initial_timeout_ms));
+        self.engine.timeout_ms = self.engine.timeout_ms.saturating_mul(2).min(
+            self.config
+                .max_timeout_ms
+                .max(self.config.initial_timeout_ms),
+        );
         if self.engine.phase == Phase::WaitServerFlight && !self.engine.to_ack.is_empty() {
             // Part of the server's flight arrived: tell it which part (RFC 9147, Section 7.1).
             self.send_ack().await
@@ -1255,15 +1351,19 @@ where
             return Ok(());
         }
         engine.flight.round = engine.flight.round.wrapping_add(1);
-        let protection = engine.flight.protection;
         let (store, datagram) = tx.split_at_mut(engine.flight.end);
         let mtu = config.mtu.min(datagram.len());
-        let overhead = protection.overhead() + HANDSHAKE_HEADER_LEN;
         let mut pos = 0;
         for i in 0..engine.flight.messages.len() {
             let message = engine.flight.messages[i];
+            if engine.flight.message_acked(i as u8) {
+                continue;
+            }
+            let protection = message.protection;
+            let overhead = protection.overhead() + HANDSHAKE_HEADER_LEN;
             let msg_type = store[message.start];
-            let body = &store[message.start + TLS_HANDSHAKE_HEADER_LEN..message.start + message.len];
+            let body =
+                &store[message.start + TLS_HANDSHAKE_HEADER_LEN..message.start + message.len];
             let mut offset = 0;
             loop {
                 if pos + overhead >= mtu {
@@ -1286,7 +1386,8 @@ where
                     offset,
                     fragment_len,
                 );
-                datagram[content + HANDSHAKE_HEADER_LEN..content + HANDSHAKE_HEADER_LEN + fragment_len]
+                datagram
+                    [content + HANDSHAKE_HEADER_LEN..content + HANDSHAKE_HEADER_LEN + fragment_len]
                     .copy_from_slice(&body[offset..offset + fragment_len]);
                 let (len, number) = engine.seal(
                     protection,
@@ -1294,7 +1395,7 @@ where
                     &mut datagram[pos..],
                     HANDSHAKE_HEADER_LEN + fragment_len,
                 )?;
-                engine.flight.log(number);
+                engine.flight.log(number, i as u8);
                 pos += len;
                 offset += fragment_len;
                 if offset >= body.len() {
@@ -1416,7 +1517,7 @@ where
                     self.rx,
                     self.handshake_buf,
                     self.tx,
-                    None::<&mut HandshakeContext<'_, CipherSuite, InsecureNoVerify>>,
+                    None::<&mut NoHandshake>,
                     true,
                     &mut out,
                 )?;

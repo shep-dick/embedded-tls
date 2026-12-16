@@ -69,12 +69,12 @@ mod change_cipher_spec;
 mod cipher_suites;
 mod common;
 mod config;
-#[cfg(feature = "dtls")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dtls")))]
-pub mod dtls;
 mod connection;
 mod content_types;
 pub mod crypto;
+#[cfg(feature = "dtls")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dtls")))]
+pub mod dtls;
 mod extensions;
 pub mod flush_policy;
 mod handshake;

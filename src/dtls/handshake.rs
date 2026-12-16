@@ -27,21 +27,20 @@ pub(crate) const HANDSHAKE_HEADER_LEN: usize = 12;
 pub(crate) const TLS_HANDSHAKE_HEADER_LEN: usize = 4;
 
 /// `ProtocolVersion` of DTLS 1.2, the legacy version of DTLS 1.3 messages.
-const DTLS12: u16 = 0xfefd;
+pub(crate) const DTLS12: u16 = 0xfefd;
 
 /// `ProtocolVersion` of DTLS 1.3, as sent in `supported_versions`.
 pub(crate) const DTLS13: u16 = 0xfefc;
 
 /// The `random` of a `HelloRetryRequest` (RFC 8446, Section 4.1.3).
-const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
-    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8,
-    0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8,
-    0x33, 0x9C,
+pub(crate) const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
-const EXTENSION_SUPPORTED_VERSIONS: u16 = 43;
-const EXTENSION_COOKIE: u16 = 44;
-const EXTENSION_KEY_SHARE: u16 = 51;
+pub(crate) const EXTENSION_SUPPORTED_VERSIONS: u16 = 43;
+pub(crate) const EXTENSION_COOKIE: u16 = 44;
+pub(crate) const EXTENSION_KEY_SHARE: u16 = 51;
 
 /// The longest cookie a `HelloRetryRequest` may carry for us to echo it.
 pub(crate) const MAX_COOKIE_LEN: usize = 255;
@@ -156,6 +155,18 @@ impl Reassembler {
         }
     }
 
+    /// Expect the peer's next message to carry `msg_seq`. A server uses this after reading a
+    /// `ClientHello` outside the reassembler.
+    pub(crate) fn expect(&mut self, msg_seq: u16) {
+        self.partial = None;
+        self.next_seq = msg_seq;
+    }
+
+    /// The message sequence number of the message being assembled.
+    pub(crate) fn next_seq(&self) -> u16 {
+        self.next_seq
+    }
+
     /// Add a fragment that arrived in `epoch`. `buf` holds the message being assembled.
     pub(crate) fn add(
         &mut self,
@@ -226,7 +237,11 @@ impl Reassembler {
 }
 
 /// Insert `[start, end)` into a sorted list of disjoint ranges, merging neighbours.
-fn insert_range<const N: usize>(ranges: &mut Vec<(usize, usize), N>, start: usize, end: usize) -> bool {
+fn insert_range<const N: usize>(
+    ranges: &mut Vec<(usize, usize), N>,
+    start: usize,
+    end: usize,
+) -> bool {
     let mut start = start;
     let mut end = end;
     let mut i = 0;
@@ -298,7 +313,8 @@ pub(crate) fn encode_client_hello<CipherSuite: TlsCipherSuite>(
                 .server_name
                 .filter(|name| !crate::handshake::client_hello::is_ip_address(name));
             if let Some(server_name) = host_name {
-                ClientHelloExtension::ServerName(ServerNameList::single(server_name)).encode(buf)?;
+                ClientHelloExtension::ServerName(ServerNameList::single(server_name))
+                    .encode(buf)?;
             }
 
             if let Some(alpn_protocols) = config.alpn_protocols {

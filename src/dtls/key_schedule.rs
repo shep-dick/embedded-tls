@@ -32,7 +32,8 @@ pub(crate) fn expand_label<H: TlsHash>(
         .map_err(|_| TlsError::InternalError)?;
     info.extend_from_slice(label)
         .map_err(|_| TlsError::InternalError)?;
-    info.push(context.len() as u8).map_err(|_| TlsError::InternalError)?;
+    info.push(context.len() as u8)
+        .map_err(|_| TlsError::InternalError)?;
     info.extend_from_slice(context)
         .map_err(|_| TlsError::InternalError)?;
     Hkdf::<H>::from_prk(secret)?.expand(&info, okm)

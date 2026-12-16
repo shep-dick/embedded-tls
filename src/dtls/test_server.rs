@@ -19,7 +19,7 @@ use super::handshake::{
 use super::key_schedule::{self, KeySchedule};
 use super::record::{self, ContentType, Epoch, RawRecord};
 use super::*;
-use crate::config::{Aes128GcmSha256, PrivateKey, TlsConfig};
+use crate::config::{Aes128GcmSha256, InsecureNoVerify, PrivateKey, TlsConfig};
 use crate::crypto::{TlsHash, certificate_verify_message};
 
 const DTLS12: u16 = 0xfefd;
@@ -27,9 +27,8 @@ const DTLS13: u16 = 0xfefc;
 const SECP256R1: u16 = 23;
 const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 const HRR_RANDOM: [u8; 32] = [
-    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8,
-    0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8,
-    0x33, 0x9C,
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 const COOKIE: &[u8] = b"a cookie from the test server";
 
@@ -342,8 +341,8 @@ impl<CipherSuite: DtlsCipherSuite> Server<CipherSuite> {
                     else {
                         continue;
                     };
-                    let (head, payload) = datagram[header_start..end]
-                        .split_at_mut(payload_start - header_start);
+                    let (head, payload) =
+                        datagram[header_start..end].split_at_mut(payload_start - header_start);
                     let epoch = &mut self.read[index];
                     let Some(seq) = epoch.unmask_sequence(head, payload, long_sequence) else {
                         continue;
@@ -425,8 +424,7 @@ impl<CipherSuite: DtlsCipherSuite> Server<CipherSuite> {
                             let current = self.write_application.as_ref().unwrap();
                             let secret =
                                 key_schedule::next_traffic_secret::<CipherSuite>(&current.secret)?;
-                            self.write_application =
-                                Some(Epoch::new(current.epoch + 1, &secret)?);
+                            self.write_application = Some(Epoch::new(current.epoch + 1, &secret)?);
                         }
                         None => {}
                     }
@@ -436,7 +434,11 @@ impl<CipherSuite: DtlsCipherSuite> Server<CipherSuite> {
             }
             ContentType::ApplicationData => {
                 assert!(self.connected, "application data before the handshake");
-                assert!(number.epoch >= 3, "application data in epoch {}", number.epoch);
+                assert!(
+                    number.epoch >= 3,
+                    "application data in epoch {}",
+                    number.epoch
+                );
                 self.report.echoed.push(content.to_vec());
                 self.send_record(ContentType::ApplicationData, content);
                 if self.options.key_update_after == Some(self.report.echoed.len())
@@ -489,7 +491,11 @@ impl<CipherSuite: DtlsCipherSuite> Server<CipherSuite> {
             }
             24 => {
                 assert!(epoch >= 3);
-                assert_eq!(body, &[0], "the client answers our KeyUpdate without asking back");
+                assert_eq!(
+                    body,
+                    &[0],
+                    "the client answers our KeyUpdate without asking back"
+                );
                 let current = self.read.iter().find(|e| e.epoch == epoch).unwrap();
                 let secret = key_schedule::next_traffic_secret::<CipherSuite>(&current.secret)?;
                 self.read.push(Epoch::new(epoch + 1, &secret)?);
@@ -506,7 +512,10 @@ impl<CipherSuite: DtlsCipherSuite> Server<CipherSuite> {
         assert!(hello.legacy_cookie.is_empty());
         assert!(hello.cipher_suites.contains(&CipherSuite::CODE_POINT));
         assert_eq!(hello.supported_versions, vec![DTLS13]);
-        assert!(!hello.has_psk_modes, "no psk_key_exchange_modes without a PSK");
+        assert!(
+            !hello.has_psk_modes,
+            "no psk_key_exchange_modes without a PSK"
+        );
 
         if self.options.retry && !self.retried {
             assert!(hello.cookie.is_none());
@@ -536,7 +545,11 @@ impl<CipherSuite: DtlsCipherSuite> Server<CipherSuite> {
             return Ok(());
         }
         if self.options.retry {
-            assert_eq!(hello.cookie.as_deref(), Some(COOKIE), "the cookie must be echoed");
+            assert_eq!(
+                hello.cookie.as_deref(),
+                Some(COOKIE),
+                "the cookie must be echoed"
+            );
         }
 
         self.transcript.update(message);
@@ -570,9 +583,11 @@ impl<CipherSuite: DtlsCipherSuite> Server<CipherSuite> {
 
         self.flight.clear();
         self.push_message(2, &hello, 0, true);
-        self.schedule.handshake(shared.as_bytes(), &self.transcript)?;
+        self.schedule
+            .handshake(shared.as_bytes(), &self.transcript)?;
         self.write_handshake = Some(Epoch::new(2, &self.schedule.server_handshake)?);
-        self.read.push(Epoch::new(2, &self.schedule.client_handshake)?);
+        self.read
+            .push(Epoch::new(2, &self.schedule.client_handshake)?);
 
         // EncryptedExtensions: none.
         self.push_message(8, &[0, 0], 2, true);
@@ -890,7 +905,14 @@ pub(super) fn fast() -> DtlsConfig {
 type Client<'a> = DtlsConnection<'a, End, TokioDelay, Aes128GcmSha256>;
 
 fn client<'a>(end: End, config: DtlsConfig, b: &'a mut Buffers) -> Client<'a> {
-    DtlsConnection::new(end, TokioDelay, config, &mut b.rx, &mut b.tx, &mut b.handshake)
+    DtlsConnection::new(
+        end,
+        TokioDelay,
+        config,
+        &mut b.rx,
+        &mut b.tx,
+        &mut b.handshake,
+    )
 }
 
 async fn open(client: &mut Client<'_>) {
@@ -982,9 +1004,16 @@ async fn small_mtu_fragments_the_certificate() {
         server.await.unwrap();
 
         let link = link.lock().unwrap();
-        assert!(link.log.to_client.len() >= 3, "the server flight spans datagrams");
+        assert!(
+            link.log.to_client.len() >= 3,
+            "the server flight spans datagrams"
+        );
         for datagram in link.log.to_client.iter().chain(&link.log.to_server) {
-            assert!(datagram.len() <= 256, "a datagram of {} bytes", datagram.len());
+            assert!(
+                datagram.len() <= 256,
+                "a datagram of {} bytes",
+                datagram.len()
+            );
         }
     })
     .await;
@@ -1075,7 +1104,10 @@ async fn new_session_ticket_is_acknowledged() {
         echo(&mut client, b"two").await;
         client.close().await.unwrap();
         let report = server.await.unwrap();
-        assert!(report.ticket_acked, "the client must ACK the NewSessionTicket");
+        assert!(
+            report.ticket_acked,
+            "the client must ACK the NewSessionTicket"
+        );
     })
     .await;
 }
@@ -1154,10 +1186,306 @@ async fn an_unanswered_client_hello_times_out() {
             &mut b,
         );
         let config = TlsConfig::new().with_server_name("factbird.com");
-        let result = client.open(TlsContext::new(&config, InsecureNoVerify)).await;
+        let result = client
+            .open(TlsContext::new(&config, InsecureNoVerify))
+            .await;
         assert!(matches!(result, Err(TlsError::Timeout)), "{result:?}");
         // The first ClientHello and three retransmissions.
         assert_eq!(link.lock().unwrap().log.to_server.len(), 4);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Our client against our server
+
+const PEER: &[u8] = b"192.0.2.7:5684";
+const COOKIE_SECRET: [u8; 32] = [7; 32];
+
+/// Run our server on `end`, echoing every message until the client closes. Returns how many
+/// messages it echoed, or the handshake error.
+async fn run_our_server(
+    end: End,
+    config: DtlsConfig,
+    without_cookie: bool,
+    peer: &'static [u8],
+) -> Result<usize, TlsError> {
+    let cert = pem_parser::pem_to_der(include_str!("../../tests/data/server-cert.pem"));
+    let key_der = pem_parser::pem_to_der(include_str!("../../tests/data/server-key.pem"));
+    let key = PrivateKey::from_sec1_der(&key_der).unwrap();
+    let certificates = [Certificate::X509(&cert[..])];
+    let mut b = Buffers::new();
+    let mut server: DtlsConnection<'_, _, _, Aes128GcmSha256> = DtlsConnection::new(
+        end,
+        TokioDelay,
+        config,
+        &mut b.rx,
+        &mut b.tx,
+        &mut b.handshake,
+    );
+    let mut context = DtlsServerContext::new(&certificates, &key, &COOKIE_SECRET, peer);
+    if without_cookie {
+        context = context.without_cookie();
+    }
+    server.accept(context).await?;
+    let mut echoed = 0;
+    let mut buf = [0u8; 512];
+    loop {
+        match server.recv(&mut buf).await {
+            Ok(len) => {
+                server.send(&buf[..len]).await?;
+                echoed += 1;
+            }
+            Err(TlsError::ConnectionClosed) => return Ok(echoed),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Spawn our server on a thread of its own: `PrivateKey` is not `Send`, so the server future
+/// is not either.
+fn spawn_our_server(
+    end: End,
+    config: DtlsConfig,
+    without_cookie: bool,
+    peer: &'static [u8],
+) -> std::thread::JoinHandle<Result<usize, TlsError>> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(run_our_server(end, config, without_cookie, peer))
+    })
+}
+
+/// The client checks the server's certificate chain and signature for real here.
+#[cfg(feature = "rustpki")]
+async fn open_verified(client: &mut Client<'_>) -> Result<(), TlsError> {
+    let ca = pem_parser::pem_to_der(include_str!("../../tests/data/ca-cert.pem"));
+    // The test certificate is for "localhost".
+    let config = TlsConfig::new().with_server_name("localhost");
+    let verifier: crate::pki::CertVerifier<
+        '_,
+        Aes128GcmSha256,
+        crate::config::InsecureIgnoreDates,
+        4096,
+    > = crate::pki::CertVerifier::new(Certificate::X509(&ca[..]));
+    client.open(TlsContext::new(&config, verifier)).await
+}
+
+#[cfg(not(feature = "rustpki"))]
+async fn open_verified(client: &mut Client<'_>) -> Result<(), TlsError> {
+    let config = TlsConfig::new().with_server_name("factbird.com");
+    client
+        .open(TlsContext::new(&config, InsecureNoVerify))
+        .await
+}
+
+#[tokio::test]
+async fn our_client_and_our_server_with_a_cookie() {
+    within(async {
+        let (client_end, server_end, link) = clean_link();
+        let server = spawn_our_server(server_end, fast(), false, PEER);
+        let mut b = Buffers::new();
+        let mut client = client(client_end, fast(), &mut b);
+        open_verified(&mut client).await.expect("handshake");
+        for i in 0..3 {
+            echo(&mut client, format!("hello {i}").as_bytes()).await;
+        }
+        client.close().await.unwrap();
+        assert_eq!(server.join().unwrap().expect("server"), 3);
+        // Two ClientHellos, the Finished, three messages and close_notify.
+        assert_eq!(link.lock().unwrap().log.to_server.len(), 7);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn our_client_and_our_server_without_a_cookie() {
+    within(async {
+        let (client_end, server_end, link) = clean_link();
+        let server = spawn_our_server(server_end, fast(), true, PEER);
+        let mut b = Buffers::new();
+        let mut client = client(client_end, fast(), &mut b);
+        if let Err(e) = open_verified(&mut client).await {
+            drop(client);
+            panic!("handshake: {e:?}; server: {:?}", server.join().unwrap());
+        }
+        echo(&mut client, b"no cookie").await;
+        client.close().await.unwrap();
+        assert_eq!(server.join().unwrap().expect("server"), 1);
+        assert_eq!(link.lock().unwrap().log.to_server.len(), 4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn our_server_fragments_to_a_small_mtu() {
+    within(async {
+        let (client_end, server_end, link) = clean_link();
+        let server = spawn_our_server(server_end, fast().with_mtu(256), false, PEER);
+        let mut b = Buffers::new();
+        let mut client = client(client_end, fast().with_mtu(256), &mut b);
+        open_verified(&mut client).await.expect("handshake");
+        echo(&mut client, b"small").await;
+        client.close().await.unwrap();
+        server.join().unwrap().expect("server");
+        let link = link.lock().unwrap();
+        assert!(link.log.to_client.len() >= 4);
+        for datagram in link.log.to_client.iter().chain(&link.log.to_server) {
+            assert!(
+                datagram.len() <= 256,
+                "a datagram of {} bytes",
+                datagram.len()
+            );
+        }
+    })
+    .await;
+}
+
+/// Drop each handshake datagram in turn: the two ClientHellos and the Finished one way; the
+/// HelloRetryRequest, the server's flight and its ACK the other. (Application data is not
+/// retransmitted, so its loss is the application's to handle.)
+#[tokio::test]
+async fn our_client_and_server_recover_from_loss() {
+    within(async {
+        for direction in [Direction::ToServer, Direction::ToClient] {
+            for drop_index in 0..3 {
+                let (client_end, server_end, _link) = link(move |d, index, _| {
+                    if d == direction && index == drop_index {
+                        Action::Drop
+                    } else {
+                        Action::Pass
+                    }
+                });
+                let server = spawn_our_server(server_end, fast(), false, PEER);
+                let mut b = Buffers::new();
+                let mut client = client(client_end, fast(), &mut b);
+                open_verified(&mut client)
+                    .await
+                    .unwrap_or_else(|e| panic!("dropping {direction:?} #{drop_index}: {e:?}"));
+                echo(&mut client, b"recovered").await;
+                client.close().await.unwrap();
+                // close_notify itself may be the lost datagram; the server then ends with the
+                // link.
+                let _ = server.join().unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn our_client_and_server_on_a_lossy_link() {
+    within(async {
+        let (client_end, server_end, _link) = link(|_, index, _| {
+            if index % 4 == 2 {
+                Action::Drop
+            } else {
+                Action::Pass
+            }
+        });
+        let server = spawn_our_server(
+            server_end,
+            fast().with_mtu(300).with_max_retransmissions(10),
+            false,
+            PEER,
+        );
+        let mut b = Buffers::new();
+        let mut client = client(
+            client_end,
+            fast().with_mtu(300).with_max_retransmissions(10),
+            &mut b,
+        );
+        open_verified(&mut client).await.expect("handshake");
+        drop(client);
+        let _ = server.join();
+    })
+    .await;
+}
+
+/// A cookie is bound to the address it was issued to: replaying the second ClientHello from
+/// another address gets it dropped.
+#[tokio::test]
+async fn a_cookie_from_another_address_is_refused() {
+    within(async {
+        // Capture a ClientHello carrying a cookie for PEER.
+        let (client_end, server_end, link) = clean_link();
+        let server = spawn_our_server(server_end, fast(), false, PEER);
+        let mut b = Buffers::new();
+        let mut client = client(client_end, fast(), &mut b);
+        open_verified(&mut client).await.expect("handshake");
+        client.close().await.unwrap();
+        server.join().unwrap().unwrap();
+        let second_hello = link.lock().unwrap().log.to_server[1].clone();
+
+        // Present it to a server that sees the client at another address.
+        let (mut attacker, server_end, link) = clean_link();
+        let server = spawn_our_server(server_end, fast(), false, b"198.51.100.1:5684");
+        attacker.send(&second_hello).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            link.lock().unwrap().log.to_client.is_empty(),
+            "the server must not answer a cookie made for another address"
+        );
+        drop(attacker);
+        assert!(server.join().unwrap().is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn our_server_with_the_hand_written_checks() {
+    // The hand-written server's ClientHello checks, applied to what our client sends our
+    // server: legacy fields and versions.
+    within(async {
+        let (client_end, server_end, link) = clean_link();
+        let server = spawn_our_server(server_end, fast(), false, PEER);
+        let mut b = Buffers::new();
+        let mut client = client(client_end, fast(), &mut b);
+        open_verified(&mut client).await.expect("handshake");
+        client.close().await.unwrap();
+        server.join().unwrap().unwrap();
+        let link = link.lock().unwrap();
+        // The HelloRetryRequest takes the first ClientHello's record number, 0.
+        let hrr = &link.log.to_client[0];
+        assert_eq!(hrr[0], 22);
+        assert_eq!(&hrr[3..11], &[0, 0, 0, 0, 0, 0, 0, 0]);
+        let hello = &link.log.to_server[1];
+        let body = &hello[13 + 12..];
+        let parsed = parse_client_hello(body);
+        assert_eq!(parsed.supported_versions, vec![DTLS13]);
+        assert!(parsed.cookie.is_some());
+    })
+    .await;
+}
+
+/// With a real verifier, the wrong server name fails the handshake: the client does check the
+/// server's certificate and signature.
+#[cfg(feature = "rustpki")]
+#[tokio::test]
+async fn a_certificate_for_another_name_is_refused() {
+    within(async {
+        let (client_end, server_end, _link) = clean_link();
+        let server = spawn_our_server(server_end, fast(), true, PEER);
+        let mut b = Buffers::new();
+        let mut client = client(client_end, fast(), &mut b);
+        let ca = pem_parser::pem_to_der(include_str!("../../tests/data/ca-cert.pem"));
+        let config = TlsConfig::new().with_server_name("example.com");
+        let verifier: crate::pki::CertVerifier<
+            '_,
+            Aes128GcmSha256,
+            crate::config::InsecureIgnoreDates,
+            4096,
+        > = crate::pki::CertVerifier::new(Certificate::X509(&ca[..]));
+        let result = client.open(TlsContext::new(&config, verifier)).await;
+        assert!(
+            matches!(result, Err(TlsError::InvalidCertificate)),
+            "{result:?}"
+        );
+        drop(client);
+        assert!(server.join().unwrap().is_err());
     })
     .await;
 }
